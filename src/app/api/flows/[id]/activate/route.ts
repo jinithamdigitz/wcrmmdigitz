@@ -1,0 +1,134 @@
+import { NextResponse } from 'next/server'
+import { getCurrentAccount, requireRole, toErrorResponse } from '@/lib/auth/mysql-account'
+import { mysqlAdmin } from '@/lib/flows/admin-client'
+import { validateFlowForActivation } from '@/lib/flows/validate'
+
+/**
+ * POST /api/flows/[id]/activate
+ *
+ * Body: { status: 'draft' | 'active' | 'archived' }
+ *
+ * Activating runs the full validator and refuses on any 'error'
+ * severity issue. Drafts and archives are unconditional — users
+ * need to be able to save broken-work-in-progress and pause flows
+ * without first fixing them.
+ *
+ * Returns the updated flow on success; on validation failure returns
+ * the full issue list so the builder can highlight each problem.
+ */
+
+export async function POST(
+  request: Request,
+  context: { params: Promise<{ id: string }> },
+) {
+  const { id } = await context.params
+
+  // Changing status (activate / draft / archive) is a write — the RLS
+  // flows_update policy requires `agent`, but the service-role client
+  // below bypasses RLS, so enforce the role here (a viewer passes the
+  // membership-only ownership check).
+  try {
+    await requireRole('agent')
+  } catch (err) {
+    return toErrorResponse(err)
+  }
+
+  let accountId: string
+  try {
+    accountId = (await getCurrentAccount()).accountId
+  } catch (err) {
+    return toErrorResponse(err)
+  }
+
+  const body = (await request.json().catch(() => null)) as
+    | { status?: 'draft' | 'active' | 'archived' }
+    | null
+  const status = body?.status
+  if (!status || !['draft', 'active', 'archived'].includes(status)) {
+    return NextResponse.json(
+      { error: "status must be one of 'draft' | 'active' | 'archived'" },
+      { status: 400 },
+    )
+  }
+
+  // Account ownership must be checked explicitly before the admin client writes.
+  const admin = mysqlAdmin()
+  const { data: existing } = await admin
+    .from('flows')
+    .select('id')
+    .eq('id', id)
+    .eq('account_id', accountId)
+    .maybeSingle()
+  if (!existing) {
+    return NextResponse.json({ error: 'Not found' }, { status: 404 })
+  }
+
+  if (status === 'active') {
+    // Re-load with the full payload the validator needs.
+    const [{ data: flow }, { data: nodes }] = await Promise.all([
+      admin
+        .from('flows')
+        .select('name, trigger_type, trigger_config, entry_node_id')
+        .eq('id', id)
+        .eq('account_id', accountId)
+        .maybeSingle(),      admin
+        .from('flow_nodes')
+        .select('node_key, node_type, config')
+        .eq('flow_id', id),
+    ])
+    if (!flow) {
+      return NextResponse.json({ error: 'Not found' }, { status: 404 })
+    }
+    const issues = validateFlowForActivation(
+      flow as {
+        name: string
+        trigger_type: 'keyword' | 'first_inbound_message' | 'manual'
+        trigger_config: Record<string, unknown>
+        entry_node_id: string | null
+      },
+      (nodes ?? []) as Array<{
+        node_key: string
+        node_type: string
+        config: Record<string, unknown>
+      }>,
+    )
+    const blockers = issues.filter((i) => i.severity === 'error')
+    if (blockers.length > 0) {
+      return NextResponse.json(
+        {
+          error: 'Cannot activate flow — fix the issues below first.',
+          issues,
+        },
+        { status: 422 },
+      )
+    }
+  }
+
+  const { error: updateError } = await admin
+    .from('flows')
+    .update({ status, updated_at: new Date().toISOString() })
+    .eq('id', id)
+    .eq('account_id', accountId)
+  if (updateError) {
+    return NextResponse.json({ error: updateError.message }, { status: 500 })
+  }
+  const { data: updated, error: readError } = await admin
+    .from('flows')
+    .select()
+    .eq('id', id)
+    .eq('account_id', accountId)
+    .maybeSingle()
+  if (readError) {
+    return NextResponse.json({ error: readError.message }, { status: 500 })
+  }
+  if (!updated) {
+    return NextResponse.json({ error: 'Not found' }, { status: 404 })
+  }
+  if (updated.status !== status) {
+    return NextResponse.json(
+      { error: 'Flow status changed before the update could be applied' },
+      { status: 409 },
+    )
+  }
+  return NextResponse.json({ flow: updated })
+}

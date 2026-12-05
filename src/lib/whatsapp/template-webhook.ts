@@ -1,0 +1,468 @@
+/**
+ * Handlers for Meta's template-lifecycle webhook events.
+ *
+ * Meta delivers three template-related webhook fields, each with a
+ * different `value` shape:
+ *
+ *   - message_template_status_update      — APPROVED / REJECTED / PAUSED / etc.
+ *   - message_template_quality_update     — GREEN / YELLOW / RED quality score
+ *   - message_template_components_update  — Meta auto-modified the template
+ *
+ * The route handler at /api/whatsapp/webhook receives every change and
+ * delegates here when `change.field` starts with `message_template_`.
+ *
+ * ─── Setup requirement (out-of-band) ──────────────────────────────
+ * These fields are NOT subscribed to by default. In Meta App Dashboard
+ * → WhatsApp → Configuration → Webhooks, you must explicitly toggle
+ * each of the three fields above. There is no API to do this for
+ * Cloud API apps — it's a one-time manual step per app. Until that's
+ * done, status updates only land via the manual "Sync from Meta"
+ * button (the legacy fallback, intentionally preserved).
+ *
+ * ─── Multi-tenant note ────────────────────────────────────────────
+ * The WABA id from the webhook is resolved to exactly one local
+ * account before any write. Updates are scoped to that account; if the
+ * WABA cannot be resolved unambiguously, the event is logged and left
+ * for the manual "Sync from Meta" path.
+ *
+ * ─── Unknown templates (issue #534) ───────────────────────────────
+ * A template created directly in Meta Business Manager has no local
+ * row until someone presses "Sync from Meta", so its status / quality
+ * events used to match 0 rows and be dropped. Both handlers now fall
+ * back to creating a stub row: the WABA id on the webhook entry
+ * resolves the owning account via `whatsapp_config.waba_id`, and the
+ * stub carries the identity (name / language / meta_template_id) plus
+ * whatever the event told us (status, rejection reason, quality
+ * score). Components are NOT known at this point — `body_text` is
+ * stored as '' (the same placeholder the sync route uses for a
+ * body-less template) and "Sync from Meta" backfills them, matching
+ * the stub on (account_id, name, language).
+ */
+
+import { randomUUID } from 'node:crypto'
+import { isUniqueViolation } from '@/lib/contacts/dedupe'
+import { normalizeStatus } from './template-status-normalize'
+
+const TEMPLATE_WEBHOOK_FIELDS = new Set([
+  'message_template_status_update',
+  'message_template_quality_update',
+  'message_template_components_update',
+])
+
+export function isTemplateWebhookField(field: string): boolean {
+  return TEMPLATE_WEBHOOK_FIELDS.has(field)
+}
+
+interface TemplateStatusUpdateValue {
+  event?: string
+  message_template_id?: string | number
+  message_template_name?: string
+  message_template_language?: string
+  reason?: string
+}
+
+interface TemplateQualityUpdateValue {
+  message_template_id?: string | number
+  message_template_name?: string
+  message_template_language?: string
+  previous_quality_score?: string
+  new_quality_score?: string
+}
+
+interface TemplateComponentsUpdateValue {
+  message_template_id?: string | number
+  message_template_name?: string
+  message_template_language?: string
+}
+
+export interface TemplateWebhookChange {
+  field: string
+  value: unknown
+  /**
+   * `entry.id` from the webhook envelope — for template events this is
+   * the WABA id. Optional for parsing compatibility; lifecycle writes
+   * are skipped when it is absent because they cannot be account-scoped.
+   */
+  wabaId?: string
+}
+
+/** `body_text` is NOT NULL; the sync route uses '' for a body-less template too. */
+const STUB_BODY_TEXT = ''
+const DEFAULT_TEMPLATE_LANGUAGE = 'en_US'
+interface WabaConfig {
+  account_id: string
+  user_id: string
+}
+
+interface AdminQueryResult<T> {
+  data: T | null
+  error: { message: string; code?: string } | null
+}
+
+interface AdminQuery<T> extends PromiseLike<AdminQueryResult<T>> {
+  eq(column: string, value: unknown): AdminQuery<T>
+}
+
+interface TemplateWebhookAdmin {
+  from(table: string): {
+    select(columns: string): AdminQuery<Record<string, unknown>[]>
+    update(values: Record<string, unknown>): AdminQuery<unknown>
+    insert(values: Record<string, unknown>): PromiseLike<{
+      error: { message: string; code?: string } | null
+    }>
+  }
+}
+
+/**
+ * Dispatch a single change record to the matching handler. Returns
+ * silently on unrecognised fields — the caller already pre-filtered
+ * via isTemplateWebhookField, but treat unknown values as no-ops
+ * defensively in case Meta adds new template fields later.
+ */
+export async function handleTemplateWebhookChange(
+  change: TemplateWebhookChange,
+  supabase: TemplateWebhookAdmin,
+): Promise<void> {
+  switch (change.field) {
+    case 'message_template_status_update':
+      await handleStatusUpdate(
+        change.value as TemplateStatusUpdateValue,
+        supabase,
+        change.wabaId,
+      )
+      return
+    case 'message_template_quality_update':
+      await handleQualityUpdate(
+        change.value as TemplateQualityUpdateValue,
+        supabase,
+        change.wabaId,
+      )
+      return
+    case 'message_template_components_update':
+      handleComponentsUpdate(
+        change.value as TemplateComponentsUpdateValue,
+      )
+      return
+  }
+}
+
+async function handleStatusUpdate(
+  value: TemplateStatusUpdateValue,
+  supabase: TemplateWebhookAdmin,
+  wabaId: string | undefined,
+): Promise<void> {
+  const metaTemplateId =
+    value.message_template_id !== undefined
+      ? String(value.message_template_id)
+      : null
+  if (!metaTemplateId || !value.event) {
+    console.warn(
+      '[template-webhook] status update missing message_template_id or event:',
+      value,
+    )
+    return
+  }
+
+  const status = normalizeStatus(value.event)
+  const config = await resolveWabaConfig(
+    supabase,
+    wabaId,
+    'status update',
+    metaTemplateId,
+    value.message_template_name,
+  )
+  if (!config) return
+
+  // Persist the rejection reason on REJECTED — that's the only event
+  // where Meta sends a human-readable explanation. Clear it on any
+  // other status flip so the UI doesn't show a stale REJECTED banner
+  // after Meta re-approves a resubmitted template.
+  const update: Record<string, unknown> = {
+    status,
+    rejection_reason:
+      status === 'REJECTED' ? value.reason ?? 'Rejected by Meta' : null,
+    submission_error: null,
+  }
+
+  const { data, error } = await runTemplateUpdate(
+    supabase,
+    metaTemplateId,
+    config.account_id,
+    update,
+  )
+
+  if (error) {
+    console.error(
+      '[template-webhook] status update failed for meta_template_id',
+      metaTemplateId,
+      error.message,
+    )
+    return
+  }
+  if (!data || data.length === 0) {
+    await createStubForUnknownTemplate({
+      kind: 'status update',
+      metaTemplateId,
+      name: value.message_template_name,
+      language: value.message_template_language,
+      wabaId,
+      config,
+      fields: update,
+      retryUpdate: () =>
+        runTemplateUpdate(supabase, metaTemplateId, config.account_id, update),
+      supabase,
+    })
+    return
+  }
+  if (data.length > 1) {
+    console.warn(
+      `[template-webhook] status update matched ${data.length} rows for meta_template_id ${metaTemplateId} — investigate.`,
+    )
+  }
+}
+
+async function handleQualityUpdate(
+  value: TemplateQualityUpdateValue,
+  supabase: TemplateWebhookAdmin,
+  wabaId: string | undefined,
+): Promise<void> {
+  const metaTemplateId =
+    value.message_template_id !== undefined
+      ? String(value.message_template_id)
+      : null
+  if (!metaTemplateId) {
+    console.warn(
+      '[template-webhook] quality update missing message_template_id:',
+      value,
+    )
+    return
+  }
+
+  const raw = value.new_quality_score
+  const score =
+    raw && ['GREEN', 'YELLOW', 'RED'].includes(raw.toUpperCase())
+      ? (raw.toUpperCase() as 'GREEN' | 'YELLOW' | 'RED')
+      : null
+
+  const config = await resolveWabaConfig(
+    supabase,
+    wabaId,
+    'quality update',
+    metaTemplateId,
+    value.message_template_name,
+  )
+  if (!config) return
+
+  const update = { quality_score: score }
+  const runUpdate = () =>
+    runTemplateUpdate(supabase, metaTemplateId, config.account_id, update)
+
+  const { data, error } = await runUpdate()
+
+  if (error) {
+    console.error(
+      '[template-webhook] quality update failed for meta_template_id',
+      metaTemplateId,
+      error.message,
+    )
+    return
+  }
+  if (!data || data.length === 0) {
+    // A quality event carries no status. Leave `status` to the column
+    // default (DRAFT) rather than guessing APPROVED — Meta does score
+    // PAUSED templates too. "Sync from Meta" fixes it up.
+    await createStubForUnknownTemplate({
+      kind: 'quality update',
+      metaTemplateId,
+      name: value.message_template_name,
+      language: value.message_template_language,
+      wabaId,
+      config,
+      fields: update,
+      retryUpdate: runUpdate,
+      supabase,
+    })
+  }
+}
+
+interface StubParams {
+  /** For log lines — 'status update' | 'quality update'. */
+  kind: string
+  metaTemplateId: string
+  name: string | undefined
+  language: string | undefined
+  wabaId: string | undefined
+  config: WabaConfig
+  /** Event-derived columns (status / rejection_reason / quality_score). */
+  fields: Record<string, unknown>
+  /** Re-runs the original UPDATE if the INSERT loses a race. */
+  retryUpdate: () => PromiseLike<{
+    data: { id: string }[] | null
+    error: { message: string } | null
+  }>
+  supabase: TemplateWebhookAdmin
+}
+
+/**
+ * 0-row fallback shared by the status and quality handlers: resolve
+ * the tenant from the WABA id and insert a stub `message_templates`
+ * row so the event isn't lost. Every early-return path logs the WABA
+ * id so an operator can tell which tenant needs a "Sync from Meta".
+ *
+ * NOTE: the sync itself is not triggered here. Its logic lives inside
+ * the POST handler of /api/whatsapp/templates/sync (behind
+ * requireRole('admin') and the caller's session), so there is nothing
+ * reusable from a webhook context without refactoring that route.
+ * The stub is enough for the status / quality to show up in the UI;
+ * components arrive on the next manual sync.
+ */
+async function createStubForUnknownTemplate(p: StubParams): Promise<void> {
+  const { kind, metaTemplateId, name, wabaId, config, supabase } = p
+  const where = `meta_template_id ${metaTemplateId} (${name ?? 'unnamed'}), WABA ${wabaId ?? 'unknown'}`
+
+  if (!name) {
+    console.warn(
+      `[template-webhook] ${kind} for unknown template ${where} — event has no message_template_name, cannot create a stub row; run "Sync from Meta".`,
+    )
+    return
+  }
+
+  // account_id is tenancy; user_id is the NOT NULL audit FK — the
+  // config owner, same convention the webhook uses for inbound writes.
+  // `category` and `status` fall back to their column defaults unless
+  // the event supplied them (status events do, quality events don't).
+  const stub = {
+    id: randomUUID(),
+    account_id: config.account_id,
+    user_id: config.user_id,
+    meta_template_id: metaTemplateId,
+    name,
+    language: p.language || DEFAULT_TEMPLATE_LANGUAGE,
+    body_text: STUB_BODY_TEXT,
+    ...p.fields,
+  }
+
+  const { error: insertError } = await supabase
+    .from('message_templates')
+    .insert(stub)
+
+  if (!insertError) {
+    console.info(
+      `[template-webhook] ${kind} for unknown template ${where} — created stub row for account ${config.account_id}; run "Sync from Meta" to backfill components.`,
+    )
+    return
+  }
+
+  if (!isUniqueViolation(insertError)) {
+    console.error(
+      `[template-webhook] ${kind} for unknown template ${where} — stub insert failed:`,
+      insertError.message,
+    )
+    return
+  }
+
+  // Unique violation: either a concurrent sync/webhook just created the
+  // row, or the account already has a local (user_id, name, language)
+  // row that isn't linked to this meta_template_id. Retry the original
+  // UPDATE once — it covers the first case; the second still needs a
+  // sync and is logged as such.
+  const { data, error } = await p.retryUpdate()
+  if (error) {
+    console.error(
+      `[template-webhook] ${kind} for unknown template ${where} — retry after unique violation failed:`,
+      error.message,
+    )
+    return
+  }
+  if (!data || data.length === 0) {
+    console.warn(
+      `[template-webhook] ${kind} for unknown template ${where} — a local row with the same name/language exists but is not linked to this meta_template_id; run "Sync from Meta" to link it.`,
+    )
+  }
+}
+
+async function resolveWabaConfig(
+  supabase: TemplateWebhookAdmin,
+  wabaId: string | undefined,
+  kind: string,
+  metaTemplateId: string,
+  name: string | undefined,
+): Promise<WabaConfig | null> {
+  const where = `meta_template_id ${metaTemplateId} (${name ?? 'unnamed'}), WABA ${wabaId ?? 'unknown'}`
+  if (!wabaId) {
+    console.warn(
+      `[template-webhook] ${kind} for template ${where} — no WABA id on the webhook entry; refusing an unscoped update.`,
+    )
+    return null
+  }
+
+  const { data, error } = await supabase
+    .from('whatsapp_config')
+    .select('account_id, user_id')
+    .eq('waba_id', wabaId)
+
+  if (error) {
+    console.error(
+      `[template-webhook] ${kind} for template ${where} — whatsapp_config lookup failed:`,
+      error.message,
+    )
+    return null
+  }
+
+  const configs = (data ?? []) as unknown as WabaConfig[]
+  if (configs.length !== 1) {
+    console.warn(
+      `[template-webhook] ${kind} for template ${where} — ${configs.length === 0 ? 'no' : configs.length} whatsapp_config rows match that WABA id; refusing an unscoped update.`,
+    )
+    return null
+  }
+
+  return configs[0]
+}
+
+async function runTemplateUpdate(
+  supabase: TemplateWebhookAdmin,
+  metaTemplateId: string,
+  accountId: string,
+  update: Record<string, unknown>,
+): Promise<{
+  data: { id: string }[] | null
+  error: { message: string } | null
+}> {
+  const { error: updateError } = await supabase
+    .from('message_templates')
+    .update(update)
+    .eq('meta_template_id', metaTemplateId)
+    .eq('account_id', accountId)
+
+  if (updateError) return { data: null, error: updateError }
+
+  const { data, error: readError } = await supabase
+    .from('message_templates')
+    .select('id')
+    .eq('meta_template_id', metaTemplateId)
+    .eq('account_id', accountId)
+  return {
+    data: data as { id: string }[] | null,
+    error: readError,
+  }
+}
+
+/**
+ * Meta auto-modified the template (typically a category reclassification
+ * — e.g. Marketing → Utility after content review).
+ *
+ * For v1 we just log and let the user pull updated components via the
+ * existing "Sync from Meta" button — persisting Meta's modified
+ * components without showing the user would silently change what they
+ * thought they submitted. A future PR could mark the row with a
+ * "Meta modified this template" banner.
+ */
+function handleComponentsUpdate(value: TemplateComponentsUpdateValue): void {
+  console.info(
+    '[template-webhook] components updated by Meta for template',
+    value.message_template_id,
+    value.message_template_name,
+    '— run "Sync from Meta" in Settings to pull the new components.',
+  )
+}
