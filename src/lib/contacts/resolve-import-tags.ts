@@ -124,7 +124,7 @@ export async function assignImportedContactTags(
   assignments: ContactTagAssignment[],
   tagIdByKey: Map<string, string>
 ): Promise<number> {
-  const rows: { contact_id: string; tag_id: string }[] = [];
+  const rows: { id: string; contact_id: string; tag_id: string }[] = [];
 
   for (const { contactId, tagNames } of assignments) {
     const assignedTagIds = new Set<string>();
@@ -132,7 +132,14 @@ export async function assignImportedContactTags(
       const tagId = tagIdByKey.get(name.trim().toLowerCase());
       if (!tagId || assignedTagIds.has(tagId)) continue;
       assignedTagIds.add(tagId);
-      rows.push({ contact_id: contactId, tag_id: tagId });
+      // The MySQL contact_tags table requires an explicit primary key.
+      // The generic query adapter only generates ids for `insert`, while
+      // this write uses `upsert`, so supply the UUID here for both adapters.
+      rows.push({
+        id: globalThis.crypto.randomUUID(),
+        contact_id: contactId,
+        tag_id: tagId,
+      });
     }
   }
 

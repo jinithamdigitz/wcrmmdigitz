@@ -29,6 +29,19 @@ interface ImportTagColor {
   color: string;
 }
 
+interface ImportCustomField {
+  id: string;
+  field_name: string;
+}
+
+function isImportCustomField(value: unknown): value is ImportCustomField {
+  return (
+    isRecord(value) &&
+    typeof value.id === 'string' &&
+    typeof value.field_name === 'string'
+  );
+}
+
 function isImportTagColor(value: unknown): value is ImportTagColor {
   return (
     isRecord(value) &&
@@ -59,6 +72,7 @@ import { useTranslations } from 'next-intl';
 
 const DEFAULT_TAG_COLOR = '#3b82f6';
 const PREVIEW_LIMIT = 5;
+const MAX_IMPORT_CUSTOM_FIELDS = 4;
 
 function truncateFilename(name: string, max = 48): string {
   if (name.length <= max) return name;
@@ -153,6 +167,7 @@ export function ImportModal({
   const [parsedRows, setParsedRows] = useState<ParsedContactRow[]>([]);
   const [hasTagsColumn, setHasTagsColumn] = useState(false);
   const [hasCompanyColumn, setHasCompanyColumn] = useState(false);
+  const [importCustomFields, setImportCustomFields] = useState<ImportCustomField[]>([]);
   const [tagColorByKey, setTagColorByKey] = useState<Map<string, string>>(
     new Map()
   );
@@ -164,6 +179,7 @@ export function ImportModal({
     failed: number;
     failedDetails: { phone: string; name?: string; reason: string }[];
     tagsAssigned: number;
+    customFieldsAssigned: number;
   } | null>(null);
 
   function reset() {
@@ -171,6 +187,7 @@ export function ImportModal({
     setParsedRows([]);
     setHasTagsColumn(false);
     setHasCompanyColumn(false);
+    setImportCustomFields([]);
     setTagColorByKey(new Map());
     setResult(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
@@ -200,13 +217,41 @@ export function ImportModal({
       setParsedRows([]);
       setHasTagsColumn(false);
       setHasCompanyColumn(false);
+      setImportCustomFields([]);
       setTagColorByKey(new Map());
       return;
     }
 
+    let customFields: ImportCustomField[] = [];
+    const csvCustomFieldNames = Object.keys(
+      rows[0]?.customFieldValues ?? {},
+    );
+    if (accountId && csvCustomFieldNames.length > 0) {
+      const { data } = await supabase
+        .from('custom_fields')
+        .select('id, field_name')
+        .eq('account_id', accountId);
+      customFields = Array.isArray(data)
+        ? data.filter(isImportCustomField)
+        : [];
+    }
+
+    const customFieldByName = new Map(
+      customFields.map((field) => [field.field_name.trim().toLowerCase(), field]),
+    );
+    const importableCustomFields = Object.keys(
+      rows[0]?.customFieldValues ?? {},
+    )
+      .flatMap((name) => {
+        const field = customFieldByName.get(name);
+        return field ? [field] : [];
+      })
+      .slice(0, MAX_IMPORT_CUSTOM_FIELDS);
+
     setParsedRows(rows);
     setHasTagsColumn(csvHasTags);
     setHasCompanyColumn(csvHasCompany);
+    setImportCustomFields(importableCustomFields);
 
     if (csvHasTags && accountId) {
       const { data: tags } = await supabase
@@ -241,6 +286,29 @@ export function ImportModal({
         throw new Error('Not authenticated');
       if (!accountId)
         throw new Error('Your profile is not linked to an account.');
+
+      const customFieldByName = new Map<string, ImportCustomField>();
+      if (Object.keys(parsedRows[0]?.customFieldValues ?? {}).length > 0) {
+        const { data: customFieldRows, error: customFieldError } = await supabase
+          .from('custom_fields')
+          .select('id, field_name')
+          .eq('account_id', accountId);
+        if (customFieldError) {
+          toast.warning(t('toastCustomFieldsWarning'));
+        } else {
+          for (const field of Array.isArray(customFieldRows)
+            ? customFieldRows.filter(isImportCustomField)
+            : []) {
+            const key = field.field_name.trim().toLowerCase();
+            if (!customFieldByName.has(key)) customFieldByName.set(key, field);
+          }
+        }
+      }
+      const importableCustomFieldNames = new Set(
+        Object.keys(parsedRows[0]?.customFieldValues ?? {})
+          .filter((name) => customFieldByName.has(name))
+          .slice(0, MAX_IMPORT_CUSTOM_FIELDS),
+      );
 
       let imported = 0;
       let skipped = 0;
@@ -301,6 +369,35 @@ export function ImportModal({
       }
 
       const tagAssignments: ContactTagAssignment[] = [];
+      const customValueAssignments: {
+        contact_id: string;
+        custom_field_id: string;
+        value: string;
+      }[] = [];
+
+      function collectCustomValues(
+        contactId: string,
+        source: ParsedContactRow,
+      ) {
+        for (const [fieldName, rawValue] of Object.entries(
+          source.customFieldValues ?? {},
+        )) {
+          const field = customFieldByName.get(fieldName.trim().toLowerCase());
+          const value = rawValue.trim();
+          if (
+            !field ||
+            !importableCustomFieldNames.has(fieldName.trim().toLowerCase()) ||
+            !value
+          ) {
+            continue;
+          }
+          customValueAssignments.push({
+            contact_id: contactId,
+            custom_field_id: field.id,
+            value,
+          });
+        }
+      }
 
       // 4) Batch insert the genuinely-new rows in chunks of 50. The DB
       //    unique index is the backstop: a 23505 (race, or a format
@@ -321,7 +418,7 @@ export function ImportModal({
         const { data, error } = await supabase
           .from('contacts')
           .insert(rows)
-          .select('id');
+          .select('id, phone');
 
         if (error) {
           // Retry individually so one bad/duplicate row doesn't sink
@@ -342,6 +439,7 @@ export function ImportModal({
             ) {
               imported++;
               importedContactIds.push(singleData.id);
+              collectCustomValues(singleData.id, source);
               if (source.tagNames.length > 0) {
                 tagAssignments.push({
                   contactId: singleData.id,
@@ -373,20 +471,25 @@ export function ImportModal({
         } else {
           const inserted = Array.isArray(data) ? data : [];
           imported += inserted.length;
-          // inserted[j] ↔ chunk[j] only holds because a single INSERT
-          // preserves RETURNING order. If this path is ever split into
-          // parallel inserts, zip by phone or returned id instead.
-          for (let j = 0; j < inserted.length; j++) {
-            const source = chunk[j];
-            const insertedContact = inserted[j];
+          // The MySQL adapter reads RETURNING rows with an `IN` query,
+          // which does not preserve insert order. Match by phone so each
+          // new contact receives the tags from its own CSV row.
+          const sourceByPhone = new Map(
+            chunk.map((source) => [normalizeKey(source.phone), source]),
+          );
+          for (const insertedContact of inserted) {
             if (
               !isRecord(insertedContact) ||
-              typeof insertedContact.id !== 'string'
+              typeof insertedContact.id !== 'string' ||
+              typeof insertedContact.phone !== 'string'
             ) {
               continue;
             }
             importedContactIds.push(insertedContact.id);
-            if (!source || source.tagNames.length === 0) continue;
+            const source = sourceByPhone.get(normalizeKey(insertedContact.phone));
+            if (!source) continue;
+            collectCustomValues(insertedContact.id, source);
+            if (source.tagNames.length === 0) continue;
             tagAssignments.push({
               contactId: insertedContact.id,
               tagNames: source.tagNames,
@@ -415,6 +518,27 @@ export function ImportModal({
         toast.warning(t('toastTagsWarning'));
       }
 
+      let customFieldsAssigned = 0;
+      try {
+        const chunkSize = 100;
+        for (
+          let i = 0;
+          i < customValueAssignments.length;
+          i += chunkSize
+        ) {
+          const chunk = customValueAssignments
+            .slice(i, i + chunkSize)
+            .map((row) => ({ id: globalThis.crypto.randomUUID(), ...row }));
+          const { error } = await supabase
+            .from('contact_custom_values')
+            .insert(chunk);
+          if (error) throw error;
+          customFieldsAssigned += chunk.length;
+        }
+      } catch {
+        toast.warning(t('toastCustomFieldsWarning'));
+      }
+
       setResult({
         imported,
         skipped,
@@ -422,6 +546,7 @@ export function ImportModal({
         failed,
         failedDetails,
         tagsAssigned,
+        customFieldsAssigned,
       });
       if (imported > 0) {
         toast.success(t('toastImported', { count: imported }));
@@ -462,6 +587,12 @@ export function ImportModal({
   // avoiding an all-dash column that wastes horizontal space.
   const previewHasCompany =
     hasCompanyColumn && preview.some((row) => row.company?.trim());
+  const previewCustomFields = importCustomFields.filter((field) => {
+    const key = field.field_name.trim().toLowerCase();
+    return preview.some((row) =>
+      Object.prototype.hasOwnProperty.call(row.customFieldValues ?? {}, key),
+    );
+  });
 
   const tagStats = useMemo(() => {
     const names = new Set<string>();
@@ -494,6 +625,9 @@ export function ImportModal({
               }}
             />
           </DialogHeader>
+          <p className="-mt-2 text-xs leading-relaxed text-muted-foreground">
+            {t('customFieldsHint')}
+          </p>
 
           <div
             role="button"
@@ -585,6 +719,14 @@ export function ImportModal({
                             {t('columns.company')}
                           </th>
                         )}
+                        {previewCustomFields.map((field) => (
+                          <th
+                            key={field.id}
+                            className="px-3 py-2 text-left font-medium whitespace-nowrap text-muted-foreground"
+                          >
+                            {field.field_name}
+                          </th>
+                        ))}
                         {previewHasTags && (
                           <th className="px-3 py-2 text-left font-medium whitespace-nowrap text-muted-foreground">
                             {t('columns.tags')}
@@ -625,6 +767,21 @@ export function ImportModal({
                               />
                             </td>
                           )}
+                          {previewCustomFields.map((field) => (
+                            <td
+                              key={field.id}
+                              className="px-3 py-2 text-muted-foreground"
+                            >
+                              <PreviewCell
+                                value={
+                                  row.customFieldValues?.[
+                                    field.field_name.trim().toLowerCase()
+                                  ] || '—'
+                                }
+                                maxWidth="max-w-[8rem]"
+                              />
+                            </td>
+                          ))}
                           {previewHasTags && (
                             <td className="px-3 py-2 align-top">
                               <ImportPreviewTags
@@ -662,6 +819,12 @@ export function ImportModal({
                   <div className="flex items-center gap-1.5 text-sm text-cyan-400">
                     <CheckCircle className="size-4 shrink-0" />
                     {t('resultTags', { count: result.tagsAssigned })}
+                  </div>
+                )}
+                {result.customFieldsAssigned > 0 && (
+                  <div className="flex items-center gap-1.5 text-sm text-cyan-400">
+                    <CheckCircle className="size-4 shrink-0" />
+                    {t('resultCustomFields', { count: result.customFieldsAssigned })}
                   </div>
                 )}
                 {result.skipped > 0 && (

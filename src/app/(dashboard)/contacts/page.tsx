@@ -58,7 +58,8 @@ import { useCan } from '@/hooks/use-can';
 import { GatedButton } from '@/components/ui/gated-button';
 import { useTranslations } from 'next-intl';
 
-const PAGE_SIZE = 25;
+const DEFAULT_PAGE_SIZE = 25;
+const PAGE_SIZE_OPTIONS = [25, 50, 100] as const;
 
 interface ContactWithTags extends Contact {
   tags?: Tag[];
@@ -123,6 +124,7 @@ export default function ContactsPage() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState<number | null>(DEFAULT_PAGE_SIZE);
   const [totalCount, setTotalCount] = useState(0);
   // Tag filter — contacts shown must have ANY of these tags (OR).
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
@@ -176,8 +178,7 @@ export default function ContactsPage() {
     // act on rows the user can no longer see.
     setSelected(new Set());
 
-    const from = page * PAGE_SIZE;
-    const to = from + PAGE_SIZE - 1;
+    const from = page * (pageSize ?? DEFAULT_PAGE_SIZE);
     const term = search.trim();
 
     let contactRows: Contact[];
@@ -188,29 +189,41 @@ export default function ContactsPage() {
       // windowed total count + pagination) so a tag covering many
       // contacts can't silently truncate the result or overflow an IN
       // clause. See migration 025_filter_contacts_by_tags.
-      const { data, error } = await supabase.rpc('filter_contacts_by_tags', {
-        p_tag_ids: selectedTagIds,
-        p_search: term || null,
-        p_limit: PAGE_SIZE,
-        p_offset: from,
-      });
-      if (seq !== fetchSeq.current) return; // superseded by a newer fetch
-      if (error) {
-        toast.error(t('toastFailedLoad'));
-        setLoading(false);
-        return;
+      const limit = pageSize ?? 1000;
+      const rows: ContactTagFilterRow[] = [];
+      let offset = pageSize === null ? 0 : from;
+      while (true) {
+        const { data, error } = await supabase.rpc('filter_contacts_by_tags', {
+          p_tag_ids: selectedTagIds,
+          p_search: term || null,
+          p_limit: limit,
+          p_offset: offset,
+        });
+        if (seq !== fetchSeq.current) return; // superseded by a newer fetch
+        if (error) {
+          toast.error(t('toastFailedLoad'));
+          setLoading(false);
+          return;
+        }
+        const batch = Array.isArray(data)
+          ? data.filter(isContactTagFilterRow)
+          : [];
+        rows.push(...batch);
+        if (pageSize !== null || batch.length < limit) break;
+        offset += batch.length;
       }
-      const rows = Array.isArray(data)
-        ? data.filter(isContactTagFilterRow)
-        : [];
       contactRows = rows.map((row) => (isContact(row) ? row : row.contact));
       count = rows.length > 0 ? Number(rows[0].total_count) : 0;
     } else {
       let query = supabase
         .from('contacts')
         .select('*')
-        .order('created_at', { ascending: false })
-        .range(from, to);
+        .count()
+        .order('created_at', { ascending: false });
+
+      if (pageSize !== null) {
+        query = query.range(from, from + pageSize - 1);
+      }
 
       if (term) {
         const like = `%${term}%`;
@@ -242,16 +255,19 @@ export default function ContactsPage() {
 
     // Fetch tags for these contacts
     const contactIds = contactRows.map((c) => c.id);
-    const { data: contactTags } = await supabase
-      .from('contact_tags')
-      .select('contact_id, tag_id')
-      .in('contact_id', contactIds);
-    if (seq !== fetchSeq.current) return; // superseded by a newer fetch
-
     const tagsByContact: Record<string, string[]> = {};
-    const contactTagRows = Array.isArray(contactTags)
-      ? contactTags.filter(isContactTagReference)
-      : [];
+    const contactTagRows: Pick<ContactTag, 'contact_id' | 'tag_id'>[] = [];
+    const tagReadChunkSize = 500;
+    for (let i = 0; i < contactIds.length; i += tagReadChunkSize) {
+      const { data: contactTags } = await supabase
+        .from('contact_tags')
+        .select('contact_id, tag_id')
+        .in('contact_id', contactIds.slice(i, i + tagReadChunkSize));
+      if (seq !== fetchSeq.current) return; // superseded by a newer fetch
+      if (Array.isArray(contactTags)) {
+        contactTagRows.push(...contactTags.filter(isContactTagReference));
+      }
+    }
     contactTagRows.forEach((ct) => {
       if (!tagsByContact[ct.contact_id]) tagsByContact[ct.contact_id] = [];
       tagsByContact[ct.contact_id].push(ct.tag_id);
@@ -266,7 +282,7 @@ export default function ContactsPage() {
 
     setContacts(enriched);
     setLoading(false);
-  }, [supabase, page, search, selectedTagIds, tagsMap, t]);
+  }, [supabase, page, pageSize, search, selectedTagIds, tagsMap, t]);
 
   // Load-once-on-mount-ish data fetches. Each setter inside runs
   // inside an async promise completion (Supabase await), not
@@ -383,7 +399,7 @@ export default function ContactsPage() {
     setBulkDeleteOpen(false);
   }
 
-  const totalPages = Math.ceil(totalCount / PAGE_SIZE);
+  const totalPages = pageSize === null ? 1 : Math.ceil(totalCount / pageSize);
   const hasNext = page < totalPages - 1;
   const hasPrev = page > 0;
 
@@ -601,17 +617,20 @@ export default function ContactsPage() {
 
       {/* Table */}
       <div className="border-border overflow-hidden rounded-lg border">
-        <Table>
+        <Table className="min-w-[980px]">
           <TableHeader>
             <TableRow className="border-border hover:bg-transparent">
-              <TableHead className="w-10">
-                <Checkbox
-                  checked={allOnPageSelected}
-                  indeterminate={!allOnPageSelected && someOnPageSelected}
-                  onCheckedChange={toggleSelectAll}
-                  disabled={contacts.length === 0}
-                  aria-label={t('selectAllOnPage')}
-                />
+              <TableHead className="sticky left-0 z-20 w-28 min-w-28 bg-background px-3">
+                <div className="flex items-center gap-2">
+                  <Checkbox
+                    checked={allOnPageSelected}
+                    indeterminate={!allOnPageSelected && someOnPageSelected}
+                    onCheckedChange={toggleSelectAll}
+                    disabled={contacts.length === 0}
+                    aria-label={t('selectAllOnPage')}
+                  />
+                  <span className="text-muted-foreground text-xs">{t('selectAll')}</span>
+                </div>
               </TableHead>
               <TableHead className="text-muted-foreground">
                 {t('tableColumns.name')}
@@ -619,16 +638,16 @@ export default function ContactsPage() {
               <TableHead className="text-muted-foreground">
                 {t('tableColumns.phone')}
               </TableHead>
-              <TableHead className="text-muted-foreground hidden md:table-cell">
+              <TableHead className="text-muted-foreground">
                 {t('tableColumns.email')}
               </TableHead>
-              <TableHead className="text-muted-foreground hidden lg:table-cell">
+              <TableHead className="text-muted-foreground">
                 {t('tableColumns.company')}
               </TableHead>
-              <TableHead className="text-muted-foreground hidden md:table-cell">
+              <TableHead className="text-muted-foreground">
                 {t('tableColumns.tags')}
               </TableHead>
-              <TableHead className="text-muted-foreground hidden lg:table-cell">
+              <TableHead className="text-muted-foreground">
                 {t('tableColumns.createdAt')}
               </TableHead>
               <TableHead className="text-muted-foreground w-12" />
@@ -679,7 +698,10 @@ export default function ContactsPage() {
                   className="border-border hover:bg-muted/50 cursor-pointer"
                   onClick={() => openDetail(contact.id)}
                 >
-                  <TableCell onClick={(e) => e.stopPropagation()}>
+                  <TableCell
+                    className="sticky left-0 z-10 bg-background px-3"
+                    onClick={(e) => e.stopPropagation()}
+                  >
                     <Checkbox
                       checked={selected.has(contact.id)}
                       onCheckedChange={() => toggleSelect(contact.id)}
@@ -696,17 +718,17 @@ export default function ContactsPage() {
                   <TableCell className="text-muted-foreground font-mono text-xs">
                     {contact.phone}
                   </TableCell>
-                  <TableCell className="text-muted-foreground hidden text-sm md:table-cell">
+                  <TableCell className="text-muted-foreground text-sm">
                     {contact.email || (
                       <span className="text-muted-foreground">-</span>
                     )}
                   </TableCell>
-                  <TableCell className="text-muted-foreground hidden text-sm lg:table-cell">
+                  <TableCell className="text-muted-foreground text-sm">
                     {contact.company || (
                       <span className="text-muted-foreground">-</span>
                     )}
                   </TableCell>
-                  <TableCell className="hidden md:table-cell">
+                  <TableCell>
                     <div className="flex flex-wrap gap-1">
                       {contact.tags && contact.tags.length > 0 ? (
                         contact.tags.slice(0, 3).map((tag) => (
@@ -731,7 +753,7 @@ export default function ContactsPage() {
                       )}
                     </div>
                   </TableCell>
-                  <TableCell className="text-muted-foreground hidden text-xs lg:table-cell">
+                  <TableCell className="text-muted-foreground text-xs">
                     {new Date(contact.created_at).toLocaleDateString('en-US', {
                       month: 'short',
                       day: 'numeric',
@@ -787,38 +809,66 @@ export default function ContactsPage() {
         </Table>
       </div>
 
-      {/* Pagination */}
-      {totalPages > 1 && (
-        <div className="flex items-center justify-between">
+      {/* Pagination and page size */}
+      {totalCount > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="text-muted-foreground text-xs">
             {t('showingPagination', {
-              start: page * PAGE_SIZE + 1,
-              end: Math.min((page + 1) * PAGE_SIZE, totalCount),
+              start: pageSize === null ? 1 : page * pageSize + 1,
+              end:
+                pageSize === null
+                  ? contacts.length
+                  : Math.min((page + 1) * pageSize, totalCount),
               total: totalCount,
             })}
           </p>
-          <div className="flex items-center gap-1">
-            <Button
-              variant="outline"
-              size="icon-sm"
-              disabled={!hasPrev}
-              onClick={() => setPage((p) => p - 1)}
-              className="border-border text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-30"
-            >
-              <ChevronLeft className="size-4" />
-            </Button>
-            <span className="text-muted-foreground px-2 text-xs">
-              {t('pageCount', { page: page + 1, total: totalPages })}
-            </span>
-            <Button
-              variant="outline"
-              size="icon-sm"
-              disabled={!hasNext}
-              onClick={() => setPage((p) => p + 1)}
-              className="border-border text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-30"
-            >
-              <ChevronRight className="size-4" />
-            </Button>
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="text-muted-foreground flex items-center gap-2 text-xs">
+              {t('rowsPerPage')}
+              <select
+                value={pageSize === null ? 'all' : String(pageSize)}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  setPageSize(value === 'all' ? null : Number(value));
+                  setPage(0);
+                }}
+                className="border-border bg-card text-foreground h-8 rounded-md border px-2 text-xs"
+              >
+                {PAGE_SIZE_OPTIONS.map((size) => (
+                  <option key={size} value={size}>
+                    {size}
+                  </option>
+                ))}
+                <option value="all">{t('allContacts')}</option>
+              </select>
+            </label>
+            {pageSize !== null && totalPages > 1 && (
+              <div className="flex items-center gap-1">
+                <Button
+                  variant="outline"
+                  size="icon-sm"
+                  disabled={!hasPrev}
+                  onClick={() => setPage((p) => p - 1)}
+                  className="border-border text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-30"
+                  aria-label={t('previousPage')}
+                >
+                  <ChevronLeft className="size-4" />
+                </Button>
+                <span className="text-muted-foreground px-2 text-xs">
+                  {t('pageCount', { page: page + 1, total: totalPages })}
+                </span>
+                <Button
+                  variant="outline"
+                  size="icon-sm"
+                  disabled={!hasNext}
+                  onClick={() => setPage((p) => p + 1)}
+                  className="border-border text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-30"
+                  aria-label={t('nextPage')}
+                >
+                  <ChevronRight className="size-4" />
+                </Button>
+              </div>
+            )}
           </div>
         </div>
       )}

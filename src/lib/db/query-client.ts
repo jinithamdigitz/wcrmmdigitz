@@ -6,18 +6,19 @@ import { CONVERSATION_SELECT } from '@/lib/inbox/conversations';
 export interface QueryFilter { column: string; op: 'eq'|'neq'|'gt'|'gte'|'lt'|'lte'|'in'|'is'|'like'|'ilike'; value: unknown }
 export interface QueryRequest {
   table: string; operation?: 'select'|'insert'|'update'|'upsert'|'delete';
-  columns?: string; returning?: string; filters?: QueryFilter[]; values?: Record<string, unknown> | Record<string, unknown>[];
+  columns?: string; count?: boolean; returning?: string; filters?: QueryFilter[]; values?: Record<string, unknown> | Record<string, unknown>[];
   anyOf?: QueryFilter[][][];
   order?: { column: string; ascending?: boolean }[]; limit?: number; offset?: number;
 }
 
 const ACCOUNT_SCOPED = new Set([
-  'accounts','contacts','conversations','pipelines','deals','custom_fields','custom_field_values','contact_custom_values','tags','contact_notes','automations','automation_steps','automation_logs','flows','flow_runs','broadcasts','broadcast_recipients','notifications','webhook_endpoints','ai_configs','ai_knowledge_documents','ai_knowledge_chunks','ai_usage_log','member_presence','quick_replies','message_templates','whatsapp_config','whatsapp_templates','account_invitations','api_keys'
+  'accounts','contacts','conversations','pipelines','deals','custom_fields','custom_field_values','tags','contact_notes','automations','automation_steps','automation_logs','flows','flow_runs','broadcasts','broadcast_recipients','notifications','webhook_endpoints','ai_configs','ai_knowledge_documents','ai_knowledge_chunks','ai_usage_log','member_presence','quick_replies','message_templates','whatsapp_config','whatsapp_templates','account_invitations','api_keys'
 ]);
 const PARENT_ACCOUNT_SCOPED = new Map([
   ['messages', { parentTable: 'conversations', foreignKey: 'conversation_id' }],
   ['pipeline_stages', { parentTable: 'pipelines', foreignKey: 'pipeline_id' }],
   ['contact_tags', { parentTable: 'contacts', foreignKey: 'contact_id' }],
+  ['contact_custom_values', { parentTable: 'contacts', foreignKey: 'contact_id' }],
 ]);
 const USER_SCOPED = new Set(['profiles','auth_sessions']);
 const SUPPORTED_TABLES = new Set([...ACCOUNT_SCOPED, ...PARENT_ACCOUNT_SCOPED.keys(), ...USER_SCOPED]);
@@ -146,6 +147,10 @@ export async function executeAccountScopedQuery(req: QueryRequest, accountId: st
     where.push(`EXISTS (SELECT 1 FROM ${ident(parentScope.parentTable)} AS ${ident('_account_parent')} WHERE ${ident('_account_parent')}.${ident('id')} = ${ident(req.table)}.${ident(parentScope.foreignKey)} AND ${ident('_account_parent')}.${ident('account_id')} = ?)`);
     params.push(accountId);
   }
+  if (req.table === 'contact_custom_values') {
+    where.push(`EXISTS (SELECT 1 FROM ${ident('custom_fields')} AS ${ident('_account_field')} WHERE ${ident('_account_field')}.${ident('id')} = ${ident(req.table)}.${ident('custom_field_id')} AND ${ident('_account_field')}.${ident('account_id')} = ?)`);
+    params.push(accountId);
+  }
   if(userScoped){
     if(req.table==='profiles' && userId){ filters.push({column:'user_id',op:'eq',value:userId}); where.push(`${ident('user_id')} = ?`); params.push(userId); }
   }
@@ -165,8 +170,17 @@ export async function executeAccountScopedQuery(req: QueryRequest, accountId: st
     if(req.order?.length) sql+=` ORDER BY ${req.order.map(o=>`${ident(o.column)} ${o.ascending===false?'DESC':'ASC'}`).join(', ')}`;
     if(typeof req.limit==='number' && req.limit>=0) sql+=` LIMIT ${Math.max(0,Math.min(req.limit,1000))}`;
     if(typeof req.offset==='number' && req.offset>=0) sql+=` OFFSET ${Math.max(0,req.offset)}`;
-    const [rows]=await pool.execute(sql,params);
-    if (!inboxConversationSelect) return {data:rows};
+    const [rows] = await pool.execute(sql, params);
+    let count: number | undefined;
+    if (req.count) {
+      const [countRows] = await pool.execute(
+        `SELECT COUNT(*) AS count FROM ${ident(req.table)}${whereSql}`,
+        params,
+      );
+      const countValue = (countRows as { count?: unknown }[])[0]?.count;
+      count = typeof countValue === 'number' ? countValue : Number(countValue ?? 0);
+    }
+    if (!inboxConversationSelect) return { data: rows, ...(count === undefined ? {} : { count }) };
 
     const conversations = rows as Record<string, unknown>[];
     const contactIds = [...new Set(
@@ -224,6 +238,7 @@ export async function executeAccountScopedQuery(req: QueryRequest, accountId: st
             ? contacts.get(conversation.contact_id) ?? null
             : null,
       })),
+      ...(count === undefined ? {} : { count }),
     };
   }
 
@@ -263,6 +278,20 @@ export async function executeAccountScopedQuery(req: QueryRequest, accountId: st
       );
       if((parentRows as {id:string}[]).length !== parentIds.length){
         throw new AccountScopedQueryError('Cross-account write blocked');
+      }
+      if (req.table === 'contact_custom_values') {
+        const fieldIds = rows.map((row) => row.custom_field_id);
+        if (fieldIds.some((id) => typeof id !== 'string' || id.length === 0)) {
+          throw new AccountScopedQueryError('A valid custom_field_id is required');
+        }
+        const uniqueFieldIds = [...new Set(fieldIds as string[])];
+        const [fieldRows] = await pool.execute(
+          `SELECT ${ident('id')} FROM ${ident('custom_fields')} WHERE ${ident('account_id')} = ? AND ${ident('id')} IN (${uniqueFieldIds.map(() => '?').join(',')})`,
+          [accountId, ...uniqueFieldIds],
+        );
+        if ((fieldRows as { id: string }[]).length !== uniqueFieldIds.length) {
+          throw new AccountScopedQueryError('Cross-account write blocked');
+        }
       }
       if(operation === 'upsert' && keys.includes('id')){
         const rowIds = [...new Set(rows.map((row) => row.id).filter((id): id is string => typeof id === 'string'))];

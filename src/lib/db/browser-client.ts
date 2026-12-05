@@ -55,6 +55,7 @@ class QueryBuilder implements PromiseLike<QueryResult> {
   private operation: 'select' | 'insert' | 'update' | 'upsert' | 'delete' =
     'select';
   private columns = '*';
+  private countRequested = false;
   private values: Record<string, unknown> | Record<string, unknown>[] = {};
   private returning?: string;
 
@@ -63,6 +64,11 @@ class QueryBuilder implements PromiseLike<QueryResult> {
   select(columns = '*') {
     if (this.operation === 'select') this.columns = columns;
     else this.returning = columns;
+    return this;
+  }
+
+  count() {
+    this.countRequested = true;
     return this;
   }
 
@@ -196,6 +202,7 @@ class QueryBuilder implements PromiseLike<QueryResult> {
           table: this.table,
           operation: this.operation,
           columns: this.columns,
+          count: this.countRequested,
           returning: this.returning,
           filters: this.filters,
           anyOf: this.anyOfGroups,

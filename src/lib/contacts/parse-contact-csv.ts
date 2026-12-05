@@ -10,6 +10,8 @@ export interface ParsedContactRow {
   company?: string;
   /** Tag names from the optional `tags` column (comma/semicolon separated). */
   tagNames: string[];
+  /** Values keyed by normalized CSV header; import matches these to existing custom fields. */
+  customFieldValues?: Record<string, string>;
 }
 
 /** Split a CSV cell into unique tag names (case-insensitive de-dupe). */
@@ -57,9 +59,9 @@ export function parseContactCsv(text: string): ParseContactCsvResult {
     };
   }
 
-  const headers = lines[0]
-    .split(',')
-    .map((h) => h.trim().toLowerCase().replace(/["']/g, ''));
+  const headers = parseCsvLine(lines[0]).map((header) =>
+    header.trim().toLowerCase(),
+  );
 
   const phoneIdx = headers.indexOf('phone');
   if (phoneIdx === -1) {
@@ -91,6 +93,17 @@ export function parseContactCsv(text: string): ParseContactCsvResult {
     // row count silently short of what's actually in the file.
     const phone = values[phoneIdx]?.replace(/["']/g, '').trim() ?? '';
 
+    const customFieldValues: Record<string, string> = {};
+    headers.forEach((header, index) => {
+      if (
+        !header ||
+        ['phone', 'name', 'email', 'company', 'tags'].includes(header)
+      ) {
+        return;
+      }
+      customFieldValues[header] = values[index]?.trim() ?? '';
+    });
+
     rows.push({
       phone,
       name:
@@ -107,6 +120,7 @@ export function parseContactCsv(text: string): ParseContactCsvResult {
           : undefined,
       tagNames:
         tagsIdx >= 0 ? parseTagCell(values[tagsIdx]?.replace(/["']/g, '')) : [],
+      ...(Object.keys(customFieldValues).length > 0 ? { customFieldValues } : {}),
     });
   }
 
